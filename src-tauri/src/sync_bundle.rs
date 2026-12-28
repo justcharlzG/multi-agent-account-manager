@@ -35,10 +35,26 @@ pub const MAX_SYNC_BODY_BYTES: usize = 128 * 1024 * 1024;
 const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SYNC_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
-  Some(v) => v,
-  None => "",
-};
+/// No author relay in the local self-use build; relay sync requires a
+/// user-configured Cloudflare Worker URL.
+pub const OFFICIAL_RELAY_URL: &str = "";
+
+/// Author-controlled hosts that must never be contacted by this build, even
+/// if a stored config from an official build (or a pasted URL) points at
+/// them. User-configured servers on any other host are unaffected.
+pub fn is_author_server_host(host: &str) -> bool {
+  let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+  ["diehao.top", "ldjx7.qzz.io", "ldjx7.dpdns.org"]
+    .iter()
+    .any(|domain| h == *domain || h.ends_with(&format!(".{domain}")))
+}
+
+pub fn is_author_server_url(raw: &str) -> bool {
+  Url::parse(raw.trim())
+    .ok()
+    .and_then(|u| u.host_str().map(is_author_server_host))
+    .unwrap_or(false)
+}
 type _HmacCheck = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1007,21 +1023,11 @@ pub async fn fetch_lan_sync_bundle(
 }
 
 pub fn official_relay_url() -> Option<String> {
-  let trimmed = OFFICIAL_RELAY_URL.trim();
-  if trimmed.is_empty() {
-    None
-  } else {
-    Some(trimmed.trim_end_matches('/').to_string())
-  }
+  None
 }
 
 pub fn normalize_relay_base_url(raw: &str) -> Result<String, String> {
-  let candidate = raw.trim();
-  let effective = if candidate.is_empty() {
-    OFFICIAL_RELAY_URL.trim()
-  } else {
-    candidate
-  };
+  let effective = raw.trim();
   if effective.is_empty() {
     return Err("请先填写 Cloudflare Worker 中转地址（https://...）".to_string());
   }
@@ -1041,6 +1047,9 @@ pub fn normalize_relay_base_url(raw: &str) -> Result<String, String> {
     .filter(|h| !h.is_empty())
     .ok_or_else(|| "中转服务地址缺少域名".to_string())?;
   let lower_host = host.to_ascii_lowercase();
+  if is_author_server_host(host) {
+    return Err("本地自用版已禁用作者中转服务，请填写自己部署的中转地址".to_string());
+  }
   if lower_host == "localhost" || lower_host.ends_with(".local") {
     return Err("中转服务地址必须是公网 HTTPS 域名".to_string());
   }
@@ -1480,6 +1489,9 @@ pub fn normalize_http_sync_url(raw_url: &str, label: &str) -> Result<String, Str
     .map(str::trim)
     .filter(|h| !h.is_empty())
     .ok_or_else(|| format!("{label} 地址缺少域名或主机"))?;
+  if is_author_server_host(host) {
+    return Err(format!("本地自用版已禁用作者服务器，请填写自己的 {label} 地址"));
+  }
   let allow_http = scheme == "http" && is_local_or_private_host(host);
   if scheme != "https" && !allow_http {
     return Err(format!("公网 {label} 仅允许使用 HTTPS 地址"));

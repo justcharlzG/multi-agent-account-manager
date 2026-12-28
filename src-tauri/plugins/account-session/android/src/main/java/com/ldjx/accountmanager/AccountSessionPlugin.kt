@@ -231,7 +231,6 @@ class DownloadApkArgs {
 internal object ExternalBrowserLauncher {
     private val INTERNAL_HOSTS = setOf(
         "tauri.localhost",
-        "hotdist.localhost",
         "musespace.localhost",
         "ipc.localhost",
         "localhost",
@@ -1195,10 +1194,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             val expectedSha = args.sha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
             try {
-                val canReuse = targetFile.exists() && targetFile.length() > 0L && (
-                    (expectedSha != null && computeSha256Hex(targetFile) == expectedSha) ||
-                        (expectedSha == null && lastDownloadedUrl == args.url && lastDownloadedPath == targetFile.absolutePath)
-                )
+                // SHA-256 is mandatory (defense in depth; the Rust caller
+                // already enforces it before reaching this plugin).
+                val requiredSha = expectedSha
+                    ?: throw IllegalStateException(AccountSessionLanguage.text("更新包缺少 SHA-256 校验值，已阻止下载安装", "Update package is missing its SHA-256 checksum; download blocked"))
+                val canReuse = targetFile.exists() && targetFile.length() > 0L &&
+                    computeSha256Hex(targetFile) == requiredSha
 
                 if (!canReuse) {
                     AccountSessionCoordinator.emitUpdateProgress(
@@ -1257,7 +1258,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         message = AccountSessionLanguage.text("正在校验安装包完整性...", "Verifying installer integrity…"),
                     )
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (expectedSha != null && actualSha != expectedSha) {
+                    if (actualSha != requiredSha) {
                         partFile.delete()
                         throw IllegalStateException(AccountSessionLanguage.text("安装包 SHA-256 校验失败，请重试", "Installer SHA-256 verification failed. Please retry."))
                     }

@@ -4048,25 +4048,6 @@ pub fn run() {
 
   let builder = tauri::Builder::default();
 
-  let builder = builder.register_uri_scheme_protocol("hotdist", |ctx, req| {
-    if ctx.webview_label() != "manager" {
-      return tauri::http::Response::builder()
-        .status(403)
-        .body(Vec::new())
-        .expect("static 403 response");
-    }
-    let dir = match ctx.app_handle().path().app_data_dir() {
-      Ok(d) => d,
-      Err(_) => {
-        return tauri::http::Response::builder()
-          .status(404)
-          .body(Vec::new())
-          .expect("static 404 response");
-      }
-    };
-    hot_update::serve_hotdist_request(&dir, req.uri().path())
-  });
-
   #[cfg(desktop)]
   let builder = builder.register_uri_scheme_protocol("musespace", |_ctx, req| {
     let raw_path = req.uri().path();
@@ -4578,12 +4559,6 @@ pub fn run() {
         let mgr_smoke = Arc::clone(&session_mgr);
         tauri::async_runtime::spawn(async move {
           mgr_smoke.run_protocol_smoke_test(&app_smoke).await;
-        });
-      }
-      if site_adapters::has_server_configured() {
-        let adapters_dir = app.path().app_data_dir()?;
-        tauri::async_runtime::spawn(async move {
-          site_adapters::sync_remote_adapters(adapters_dir).await;
         });
       }
       session_mgr.start_observability_loop();

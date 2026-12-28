@@ -6,36 +6,20 @@ use tauri::AppHandle;
 use tauri::Emitter;
 use url::Url;
 
-const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
+// Local self-use build: updates only ever come from the user's own fork.
+// There is no author server, no official edition and no forced-update policy.
 const LATEST_COMMUNITY_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest-community.json";
-const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
+  "https://github.com/justcharlzG/multi-agent-account-manager/releases/latest/download/latest-community.json";
 const GITHUB_RELEASES_LIST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases?per_page=20";
+  "https://api.github.com/repos/justcharlzG/multi-agent-account-manager/releases?per_page=20";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
-const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
-const RAW_EDITION: &str = match option_env!("DIEHAO_EDITION") {
-  Some(v) => v,
-  None => "",
-};
+  "https://github.com/justcharlzG/multi-agent-account-manager/releases";
+const FORK_RELEASE_DOWNLOAD_PREFIX: &str =
+  "/justcharlzG/multi-agent-account-manager/releases/download/";
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub fn current_edition() -> &'static str {
-  let raw = RAW_EDITION.trim();
-  if raw.eq_ignore_ascii_case("community") {
-    "community"
-  } else if raw.eq_ignore_ascii_case("official") {
-    "official"
-  } else if cfg!(has_local_extensions) || !RAW_SERVER_URL.trim().is_empty() {
-    "official"
-  } else {
-    "community"
-  }
+  "community"
 }
 
 fn is_community_edition() -> bool {
@@ -71,44 +55,6 @@ fn is_asset_allowed_for_edition(edition: &str, url: &str, filename: Option<&str>
   } else {
     !is_comm
   }
-}
-
-fn is_allowed_http_loopback(url: &Url) -> bool {
-  url.scheme() == "http"
-    && url
-      .host_str()
-      .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"))
-}
-
-fn server_releases_url() -> Option<String> {
-  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
-  let parsed = Url::parse(clean).ok()?;
-  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
-    Some(format!("{clean}/v1/releases/latest"))
-  } else {
-    None
-  }
-}
-
-fn server_thanks_url() -> Option<String> {
-  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
-  let parsed = Url::parse(clean).ok()?;
-  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
-    Some(format!("{clean}/v1/thanks/latest"))
-  } else {
-    None
-  }
-}
-
-fn is_allowed_server_host(host: &str) -> bool {
-  let clean = RAW_SERVER_URL.trim();
-  if clean.is_empty() {
-    return false;
-  }
-  Url::parse(clean)
-    .ok()
-    .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
-    .unwrap_or(false)
 }
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -289,22 +235,25 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
   c.is_prerelease && !l.is_prerelease
 }
 
-fn is_allowed_github_host(host: &str) -> bool {
-  let lower = host.to_ascii_lowercase();
-  lower == "github.com"
-    || lower.ends_with(".github.com")
-    || lower == "githubusercontent.com"
-    || lower.ends_with(".githubusercontent.com")
-}
-
 fn validate_download_url(raw: &str) -> Result<Url, String> {
   let parsed = Url::parse(raw.trim()).map_err(|_| "无效的更新包下载地址".to_string())?;
-  if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
+  if parsed.scheme() != "https" {
     return Err("仅允许通过 HTTPS 下载更新包".to_string());
   }
   let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_server_host(host) {
-    return Err(format!("不支持的更新源主机: {host}"));
+  if !host.eq_ignore_ascii_case("github.com")
+    || !parsed.path().starts_with(FORK_RELEASE_DOWNLOAD_PREFIX)
+    || !parsed.username().is_empty()
+    || parsed.password().is_some()
+    || parsed.port().is_some()
+    || parsed.query().is_some()
+    || parsed.fragment().is_some()
+    || parsed
+      .path()
+      .split('/')
+      .any(|seg| seg == "." || seg == ".." || seg.contains('%') || seg.contains('\\'))
+  {
+    return Err(format!("不支持的更新源: {host}{}", parsed.path()));
   }
   Ok(parsed)
 }
@@ -443,126 +392,19 @@ async fn fetch_text_with_status(
   }
 }
 
-fn server_policy_url() -> Option<String> {
-  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
-  let parsed = Url::parse(clean).ok()?;
-  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
-    Some(format!("{clean}/v1/policy/latest"))
-  } else {
-    None
-  }
-}
-
-async fn fetch_server_min_version_policy(
-  app: &AppHandle,
-  user_agent: &str,
-) -> Option<(Option<String>, Option<i64>, Option<String>)> {
-  let url = server_policy_url()?;
-  let (200..=299, body) = fetch_text_with_status(app, &url, user_agent, Some("application/json"))
-    .await
-    .ok()?
-  else {
-    return None;
-  };
-  let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-  let raw_payload = val.get("rawPayload").and_then(|v| v.as_str()).unwrap_or("");
-  let version = val.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-  let signature = val.get("signature").and_then(|v| v.as_str()).unwrap_or("");
-  const PRO_PK: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
-    Some(v) => v,
-    None => "",
-  };
-  if !PRO_PK.trim().is_empty() {
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use base64::Engine;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    if raw_payload.is_empty() || signature.is_empty() || version <= 0 {
-      return None;
-    }
-    let pk_bytes = URL_SAFE_NO_PAD
-      .decode(PRO_PK.trim())
-      .or_else(|_| STANDARD.decode(PRO_PK.trim()))
-      .ok()?;
-    let pk_arr: [u8; 32] = pk_bytes.try_into().ok()?;
-    let vk = VerifyingKey::from_bytes(&pk_arr).ok()?;
-    let sig_bytes = URL_SAFE_NO_PAD
-      .decode(signature.trim())
-      .or_else(|_| STANDARD.decode(signature.trim()))
-      .ok()?;
-    let sig_arr: [u8; 64] = sig_bytes.try_into().ok()?;
-    let sig = Signature::from_bytes(&sig_arr);
-    let signing_input = format!("DHPOL1.{version}.{raw_payload}");
-    if vk.verify(signing_input.as_bytes(), &sig).is_err() {
-      return None;
-    }
-  }
-  let pol = if !raw_payload.is_empty() {
-    serde_json::from_str::<serde_json::Value>(raw_payload).ok()?
-  } else {
-    val.get("policy")?.clone()
-  };
-  let min_ver = pol
-    .get("minSupportedVersion")
-    .and_then(|v| v.as_str())
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-  let enforce_at = pol
-    .get("minVersionEnforceAtMs")
-    .and_then(|v| v.as_i64())
-    .filter(|v| *v > 0);
-  let notice = pol
-    .get("minVersionNotice")
-    .and_then(|v| v.as_str())
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-  Some((min_ver, enforce_at, notice))
-}
-
 async fn enrich_update_result(
-  app: &AppHandle,
-  user_agent: &str,
+  _app: &AppHandle,
+  _user_agent: &str,
   mut res: UpdateCheckResult,
 ) -> UpdateCheckResult {
-  if let Some((pol_min, pol_at, pol_notice)) =
-    fetch_server_min_version_policy(app, user_agent).await
-  {
-    if pol_min.is_some() {
-      res.min_supported_version = pol_min;
-      res.min_version_enforce_at_ms = pol_at;
-      res.min_version_notice = pol_notice;
-    }
-  }
-  let now_ms = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.as_millis() as i64)
-    .unwrap_or(0);
-  if let Some(ref min_ver) = res.min_supported_version {
-    let outdated = is_newer_version(&res.current_version, min_ver);
-    if outdated {
-      let enforce_at = res.min_version_enforce_at_ms.unwrap_or(0);
-      if enforce_at > 0 && now_ms < enforce_at {
-        res.grace_update_required = true;
-      } else {
-        res.force_update_required = true;
-      }
-    }
-  }
-  res.active_hot_version = crate::hot_update::active_hot_bundle_version(app);
-  if !res.force_update_required {
-    if let Some(hot) = crate::hot_update::check_frontend_hot_update(app).await {
-      if hot.active_version.is_some() {
-        res.active_hot_version = hot.active_version;
-      }
-      if hot.available {
-        res.hot_update_available = true;
-        res.hot_update_version = hot.bundle_version;
-        res.hot_update_notes = hot.notes;
-        res.hot_update_changed_files = hot.changed_files;
-        res.hot_update_total_files = hot.total_files;
-        res.hot_update_changed_bytes = hot.changed_bytes;
-      }
-    }
-  }
+  // No author policy / hot-update enrichment: never force an update.
+  res.min_supported_version = None;
+  res.min_version_enforce_at_ms = None;
+  res.min_version_notice = None;
+  res.force_update_required = false;
+  res.grace_update_required = false;
+  res.hot_update_available = false;
+  res.active_hot_version = None;
   res
 }
 
@@ -601,16 +443,13 @@ fn manifest_to_update_result(
     size: asset.and_then(|a| a.size),
     release_page_url: manifest
       .release_page_url
+      .filter(|u| {
+        u.starts_with("https://github.com/justcharlzG/multi-agent-account-manager/")
+      })
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-    min_supported_version: manifest
-      .min_supported_version
-      .map(|s| s.trim().to_string())
-      .filter(|s| !s.is_empty()),
-    min_version_enforce_at_ms: manifest.min_version_enforce_at_ms.filter(|v| *v > 0),
-    min_version_notice: manifest
-      .min_version_notice
-      .map(|s| s.trim().to_string())
-      .filter(|s| !s.is_empty()),
+    min_supported_version: None,
+    min_version_enforce_at_ms: None,
+    min_version_notice: None,
     force_update_required: false,
     grace_update_required: false,
     hot_update_available: false,
@@ -739,6 +578,9 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       size: asset.map(|a| a.size),
       release_page_url: release
         .html_url
+        .filter(|u| {
+          u.starts_with("https://github.com/justcharlzG/multi-agent-account-manager/")
+        })
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
       min_supported_version: None,
       min_version_enforce_at_ms: None,
@@ -755,114 +597,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     };
     return Ok(enrich_update_result(app, &user_agent, res).await);
   }
-
-  if let Some(srv_url) = server_releases_url() {
-    if let Ok((200..=299, body)) =
-      fetch_text_with_status(app, &srv_url, &user_agent, Some("application/json")).await
-    {
-      if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-        let manifest_val = val.get("manifest").cloned().unwrap_or(val);
-        if let Ok(manifest) = serde_json::from_value::<LatestManifest>(manifest_val) {
-          if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest)
-          {
-            return Ok(enrich_update_result(app, &user_agent, res).await);
-          }
-        }
-      }
-    }
-  }
-
-  if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
-  {
-    if let Ok(manifest) = serde_json::from_value::<LatestManifest>(
-      serde_json::from_str::<serde_json::Value>(&body).unwrap_or(serde_json::Value::Null),
-    ) {
-      if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
-        return Ok(enrich_update_result(app, &user_agent, res).await);
-      }
-    }
-  }
-
-  let (status, body) = fetch_text_with_status(
-    app,
-    GITHUB_LATEST_API_URL,
-    &user_agent,
-    Some("application/vnd.github+json"),
-  )
-  .await?;
-
-  if status == 404 {
-    let res = UpdateCheckResult {
-      edition: edition.to_string(),
-      current_version: current_version.clone(),
-      latest_version: current_version,
-      has_update: false,
-      release_notes: "当前仓库尚未发布任何 GitHub Release 版本。".to_string(),
-      pub_date: None,
-      download_url: None,
-      sha256: None,
-      filename: None,
-      size: None,
-      release_page_url: RELEASES_PAGE_URL.to_string(),
-      min_supported_version: None,
-      min_version_enforce_at_ms: None,
-      min_version_notice: None,
-      force_update_required: false,
-      grace_update_required: false,
-      hot_update_available: false,
-      hot_update_version: None,
-      hot_update_notes: None,
-      hot_update_changed_files: 0,
-      hot_update_total_files: 0,
-      hot_update_changed_bytes: 0,
-      active_hot_version: None,
-    };
-    return Ok(enrich_update_result(app, &user_agent, res).await);
-  }
-
-  if !(200..=299).contains(&status) {
-    return Err(format!("检查更新失败（GitHub API HTTP {status}）"));
-  }
-
-  let release: GithubRelease =
-    serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
-  let latest_version = clean_version(&release.tag_name).to_string();
-  let has_update = is_newer_version(&current_version, &latest_version);
-  let asset = select_github_asset(&release.assets, platform_key, false);
-
-  let res = UpdateCheckResult {
-    edition: edition.to_string(),
-    current_version: current_version.clone(),
-    latest_version: if latest_version.is_empty() {
-      current_version
-    } else {
-      latest_version
-    },
-    has_update,
-    release_notes: release.body.unwrap_or_default(),
-    pub_date: release.published_at,
-    download_url: asset.map(|a| a.browser_download_url.clone()),
-    sha256: asset.and_then(|a| extract_sha256_digest(a.digest.as_deref())),
-    filename: asset.map(|a| a.name.clone()),
-    size: asset.map(|a| a.size),
-    release_page_url: release
-      .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-    min_supported_version: None,
-    min_version_enforce_at_ms: None,
-    min_version_notice: None,
-    force_update_required: false,
-    grace_update_required: false,
-    hot_update_available: false,
-    hot_update_version: None,
-    hot_update_notes: None,
-    hot_update_changed_files: 0,
-    hot_update_total_files: 0,
-    hot_update_changed_bytes: 0,
-    active_hot_version: None,
-  };
-  Ok(enrich_update_result(app, &user_agent, res).await)
+  Err("本地自用版仅支持社区版更新通道".to_string())
 }
 
 #[cfg(desktop)]
@@ -906,7 +641,10 @@ async fn download_to_updates_cache(
   std::fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
 
   let dest_path = updates_dir.join(filename);
-  let expected_hex = extract_sha256_digest(expected_sha256);
+  let expected_hex = Some(
+    extract_sha256_digest(expected_sha256)
+      .ok_or_else(|| "更新包缺少 SHA-256 校验值，已阻止下载安装".to_string())?,
+  );
 
   if let Some(ref want) = expected_hex {
     if dest_path.is_file() {
@@ -939,6 +677,9 @@ async fn download_to_updates_cache(
   }
 
   let total = resp.content_length().filter(|&n| n > 0);
+  if total.is_some_and(|n| n > MAX_UPDATE_DOWNLOAD_BYTES) {
+    return Err("更新包体积异常，已阻止下载".to_string());
+  }
   let mut file =
     std::fs::File::create(&part_path).map_err(|e| format!("创建临时更新文件失败: {e}"))?;
   let mut hasher = Sha256::new();
@@ -960,6 +701,10 @@ async fn download_to_updates_cache(
     })?;
     hasher.update(&chunk);
     downloaded = downloaded.saturating_add(chunk.len() as u64);
+    if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+      let _ = std::fs::remove_file(&part_path);
+      return Err("更新包体积异常，已阻止下载".to_string());
+    }
 
     let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
     if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
@@ -1389,6 +1134,8 @@ pub async fn download_and_install_update(
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
   let validated_url = validate_download_url(&req.download_url)?;
+  let sha256 = extract_sha256_digest(req.sha256.as_deref())
+    .ok_or_else(|| "更新包缺少 SHA-256 校验值，已阻止下载安装".to_string())?;
   if !is_asset_allowed_for_edition(current_edition(), validated_url.as_str(), req.filename.as_deref()) {
     return Err(if is_community_edition() {
       "更新包版本不匹配：当前为社区版，已阻止安装非社区版安装包".to_string()
@@ -1404,11 +1151,10 @@ pub async fn download_and_install_update(
 
   #[cfg(target_os = "android")]
   {
-    let sha = extract_sha256_digest(req.sha256.as_deref());
     let res = crate::platform::mobile::download_and_install_apk(
       app,
       validated_url.as_str(),
-      sha.as_deref(),
+      Some(sha256.as_str()),
       &filename,
       &user_agent,
     )
@@ -1421,7 +1167,7 @@ pub async fn download_and_install_update(
 
   #[cfg(target_os = "ios")]
   {
-    let _ = (filename, user_agent);
+    let _ = (filename, user_agent, &sha256);
     crate::platform::mobile::open_external_url(app, validated_url.as_str()).await?;
     Ok(InstallUpdateOutcome {
       status: "installer_launched".to_string(),
@@ -1434,7 +1180,7 @@ pub async fn download_and_install_update(
     let (dest_path, downloaded) = match download_to_updates_cache(
       app,
       validated_url.as_str(),
-      req.sha256.as_deref(),
+      Some(sha256.as_str()),
       &filename,
       &user_agent,
     )
@@ -1511,15 +1257,8 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   }
 }
 
-const COMMUNITY_QR_JSON_URL: &str =
-  "https://raw.githubusercontent.com/ldjx7/multi-agent-account-manager/main/community.json";
 const COMMUNITY_DISCUSSIONS_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/discussions";
-const COMMUNITY_TELEGRAM_URL: &str = "https://t.me/+MvesIGdQFGxiODk9";
-const MAX_QR_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-static COMMUNITY_QR_CACHE: tokio::sync::OnceCell<
-  tokio::sync::Mutex<Option<(std::time::Instant, CommunityQrInfo)>>,
-> = tokio::sync::OnceCell::const_new();
+  "https://github.com/justcharlzG/multi-agent-account-manager/discussions";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1539,23 +1278,6 @@ pub struct CommunityQrInfo {
   pub source: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteCommunityConfig {
-  title: Option<String>,
-  subtitle: Option<String>,
-  qr_url: Option<String>,
-  wechat_qr_url: Option<String>,
-  qr_url2: Option<String>,
-  wechat_qr_url2: Option<String>,
-  wechat_id: Option<String>,
-  qq_group2: Option<String>,
-  telegram_url: Option<String>,
-  group_tip: Option<String>,
-  github_url: Option<String>,
-  updated_at: Option<String>,
-}
-
 fn fallback_community_qr() -> CommunityQrInfo {
   CommunityQrInfo {
     title: "加入「叠号」AI交流群".to_string(),
@@ -1564,171 +1286,20 @@ fn fallback_community_qr() -> CommunityQrInfo {
     wechat_qr_data_url: None,
     qr2_data_url: None,
     wechat_qr2_data_url: None,
-    wechat_id: "550964438".to_string(),
-    qq_group2: "1138663613".to_string(),
-    telegram_url: COMMUNITY_TELEGRAM_URL.to_string(),
-    group_tip: "1/2群已满：QQ 可加 3群 1138663613，微信可扫码加入 4群 / 添加作者 QQ 550964438 或个人微信。".to_string(),
+    wechat_id: String::new(),
+    qq_group2: String::new(),
+    telegram_url: String::new(),
+    group_tip: "本地自用版不拉取远程交流群配置。".to_string(),
     github_url: COMMUNITY_DISCUSSIONS_URL.to_string(),
     updated_at: None,
     source: "fallback".to_string(),
   }
 }
 
-fn detect_qr_mime(content_type: Option<&str>, bytes: &[u8]) -> Option<&'static str> {
-  if let Some(ct) = content_type {
-    let lower = ct.to_ascii_lowercase();
-    if lower.contains("image/png") {
-      return Some("image/png");
-    }
-    if lower.contains("image/jpeg") || lower.contains("image/jpg") {
-      return Some("image/jpeg");
-    }
-    if lower.contains("image/webp") {
-      return Some("image/webp");
-    }
-    if lower.contains("image/svg+xml") {
-      return Some("image/svg+xml");
-    }
-  }
-  if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-    return Some("image/png");
-  }
-  if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-    return Some("image/jpeg");
-  }
-  if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-    return Some("image/webp");
-  }
-  None
+pub async fn fetch_community_qr(_force: bool) -> Result<CommunityQrInfo, String> {
+  // Local self-use build: never fetch remote community/QR config.
+  Ok(fallback_community_qr())
 }
-
-async fn fetch_qr_image_data_url(
-  client: &reqwest::Client,
-  raw_url: Option<String>,
-) -> Option<String> {
-  let qr_url_raw = raw_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
-  let qr_url = Url::parse(&qr_url_raw).ok()?;
-  if qr_url.scheme() != "https" {
-    return None;
-  }
-  let img_resp = client.get(qr_url).send().await.ok()?;
-  if !img_resp.status().is_success() {
-    return None;
-  }
-  let ct = img_resp
-    .headers()
-    .get(reqwest::header::CONTENT_TYPE)
-    .and_then(|v| v.to_str().ok())
-    .map(|s| s.to_string());
-  let bytes = img_resp.bytes().await.ok()?;
-  if bytes.is_empty() || bytes.len() > MAX_QR_IMAGE_BYTES {
-    return None;
-  }
-  let mime = detect_qr_mime(ct.as_deref(), &bytes)?;
-  use base64::Engine as _;
-  let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-  Some(format!("data:{mime};base64,{encoded}"))
-}
-
-async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
-  let config_url = std::env::var("MAAM_COMMUNITY_QR_URL")
-    .ok()
-    .map(|v| v.trim().to_string())
-    .filter(|v| !v.is_empty())
-    .unwrap_or_else(|| COMMUNITY_QR_JSON_URL.to_string());
-  let parsed = Url::parse(&config_url).map_err(|_| "无效的交流群配置地址".to_string())?;
-  if parsed.scheme() != "https" {
-    return Err("仅支持 HTTPS 远程配置".to_string());
-  }
-
-  let client = build_http_client(&format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")), 5)?;
-  let resp = client
-    .get(parsed)
-    .send()
-    .await
-    .map_err(|e| format!("拉取交流群配置失败: {e}"))?;
-  if !resp.status().is_success() {
-    return Err(format!("拉取交流群配置返回 {}", resp.status()));
-  }
-  let cfg = resp
-    .json::<RemoteCommunityConfig>()
-    .await
-    .map_err(|e| format!("解析交流群配置失败: {e}"))?;
-
-  let mut info = fallback_community_qr();
-  if let Some(v) = cfg.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-    info.title = v;
-  }
-  if let Some(v) = cfg.subtitle.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-    info.subtitle = v;
-  }
-  if let Some(v) = cfg.wechat_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-    info.wechat_id = v;
-  }
-  if let Some(v) = cfg.qq_group2.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-    info.qq_group2 = v;
-  }
-  if let Some(v) = cfg
-    .telegram_url
-    .map(|s| s.trim().to_string())
-    .filter(|s| Url::parse(s).is_ok_and(|u| u.scheme() == "https"))
-  {
-    info.telegram_url = v;
-  }
-  if let Some(v) = cfg.group_tip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-    info.group_tip = v;
-  }
-  if let Some(v) = cfg
-    .github_url
-    .map(|s| s.trim().to_string())
-    .filter(|s| Url::parse(s).is_ok_and(|u| u.scheme() == "https"))
-  {
-    info.github_url = v;
-  }
-  info.updated_at = cfg.updated_at.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-
-  let (qr_data_url, wechat_qr_data_url, qr2_data_url, wechat_qr2_data_url) = tokio::join!(
-    fetch_qr_image_data_url(&client, cfg.qr_url),
-    fetch_qr_image_data_url(&client, cfg.wechat_qr_url),
-    fetch_qr_image_data_url(&client, cfg.qr_url2),
-    fetch_qr_image_data_url(&client, cfg.wechat_qr_url2)
-  );
-  info.qr_data_url = qr_data_url;
-  info.wechat_qr_data_url = wechat_qr_data_url;
-  info.qr2_data_url = qr2_data_url;
-  info.wechat_qr2_data_url = wechat_qr2_data_url;
-  info.source = "remote".to_string();
-  Ok(info)
-}
-
-pub async fn fetch_community_qr(force: bool) -> Result<CommunityQrInfo, String> {
-  let cache_lock = COMMUNITY_QR_CACHE
-    .get_or_init(|| async { tokio::sync::Mutex::new(None) })
-    .await;
-  if !force {
-    let guard = cache_lock.lock().await;
-    if let Some((fetched_at, ref cached)) = *guard {
-      if fetched_at.elapsed() < std::time::Duration::from_secs(600) {
-        return Ok(cached.clone());
-      }
-    }
-  }
-
-  let info = match load_remote_community_qr().await {
-    Ok(remote) => remote,
-    Err(_) => fallback_community_qr(),
-  };
-  let mut guard = cache_lock.lock().await;
-  *guard = Some((std::time::Instant::now(), info.clone()));
-  Ok(info)
-}
-
-const SPECIAL_THANKS_JSON_URL: &str =
-  "https://raw.githubusercontent.com/ldjx7/multi-agent-account-manager/main/thanks.json";
-const MAX_THANKS_AVATAR_BYTES: usize = 512 * 1024;
-static SPECIAL_THANKS_CACHE: tokio::sync::OnceCell<
-  tokio::sync::Mutex<Option<(std::time::Instant, SpecialThanksInfo)>>,
-> = tokio::sync::OnceCell::const_new();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1784,110 +1355,6 @@ struct RemoteThanksConfig {
   alipay: Vec<RemoteThanksEntry>,
   #[serde(default)]
   binance: Vec<RemoteThanksEntry>,
-}
-
-async fn fetch_avatar_image_data_url(
-  client: &reqwest::Client,
-  raw_url: Option<String>,
-) -> Option<String> {
-  let clean = raw_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
-  let lower = clean.to_ascii_lowercase();
-  if lower.starts_with("data:image/") {
-    if clean.len() <= MAX_THANKS_AVATAR_BYTES * 2
-      && (lower.starts_with("data:image/png;")
-        || lower.starts_with("data:image/jpeg;")
-        || lower.starts_with("data:image/jpg;")
-        || lower.starts_with("data:image/webp;")
-        || lower.starts_with("data:image/gif;"))
-    {
-      return Some(clean);
-    }
-    return None;
-  }
-  let parsed = Url::parse(&clean).ok()?;
-  if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
-    return None;
-  }
-  let resp = client.get(parsed).send().await.ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
-  let ct = resp
-    .headers()
-    .get(reqwest::header::CONTENT_TYPE)
-    .and_then(|v| v.to_str().ok())
-    .map(ToString::to_string);
-  let bytes = resp.bytes().await.ok()?;
-  if bytes.is_empty() || bytes.len() > MAX_THANKS_AVATAR_BYTES {
-    return None;
-  }
-  let mime = detect_qr_mime(ct.as_deref(), &bytes)?;
-  use base64::Engine as _;
-  let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-  Some(format!("data:{mime};base64,{encoded}"))
-}
-
-fn resolve_thanks_avatar_url(entry: &RemoteThanksEntry, is_qq: bool) -> Option<String> {
-  if let Some(u) = entry
-    .avatar_url
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-  {
-    return Some(u.to_string());
-  }
-  if is_qq {
-    if let Some(qq_num) = entry
-      .qq
-      .as_deref()
-      .map(str::trim)
-      .filter(|s| (5..=15).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
-    {
-      return Some(format!("https://q1.qlogo.cn/g?b=qq&nk={qq_num}&s=100"));
-    }
-  }
-  None
-}
-
-async fn resolve_thanks_entries(
-  client: &reqwest::Client,
-  entries: Vec<RemoteThanksEntry>,
-  is_qq: bool,
-) -> Vec<SpecialThanksItem> {
-  use futures_util::stream::{self, StreamExt};
-
-  let filtered: Vec<(usize, RemoteThanksEntry, Option<String>)> = entries
-    .into_iter()
-    .filter(|e| !e.name.trim().is_empty())
-    .take(120)
-    .enumerate()
-    .map(|(idx, e)| {
-      let url = resolve_thanks_avatar_url(&e, is_qq);
-      (idx, e, url)
-    })
-    .collect();
-
-  let mut results = stream::iter(filtered.into_iter().map(|(idx, entry, avatar_url)| {
-    let cli = client.clone();
-    async move {
-      let avatar_data_url = fetch_avatar_image_data_url(&cli, avatar_url).await;
-      let item = SpecialThanksItem {
-        name: entry.name.trim().chars().take(40).collect(),
-        avatar_data_url,
-        note: entry
-          .note
-          .map(|s| s.trim().chars().take(80).collect::<String>())
-          .filter(|s| !s.is_empty()),
-      };
-      (idx, item)
-    }
-  }))
-  .buffer_unordered(8)
-  .collect::<Vec<_>>()
-  .await;
-
-  results.sort_by_key(|(idx, _)| *idx);
-  results.into_iter().map(|(_, item)| item).collect()
 }
 
 fn build_thanks_base(cfg: &RemoteThanksConfig, source: &str) -> SpecialThanksInfo {
@@ -1953,122 +1420,10 @@ fn fallback_special_thanks() -> SpecialThanksInfo {
   info
 }
 
-fn parse_remote_thanks_config(val: serde_json::Value) -> Result<RemoteThanksConfig, String> {
-  let inner = match val.get("thanks") {
-    Some(v) if v.is_object() => v.clone(),
-    _ => val,
-  };
-  serde_json::from_value::<RemoteThanksConfig>(inner)
-    .map_err(|e| format!("解析特别感谢名单失败: {e}"))
-}
-
-async fn load_remote_special_thanks() -> Result<SpecialThanksInfo, String> {
-  let override_url = std::env::var("MAAM_SPECIAL_THANKS_URL")
-    .ok()
-    .map(|v| v.trim().to_string())
-    .filter(|v| !v.is_empty());
-
-  let mut candidates: Vec<(String, &'static str)> = Vec::new();
-  if let Some(url) = override_url {
-    candidates.push((url, "remote"));
-  } else {
-    if let Some(url) = server_thanks_url() {
-      candidates.push((url, "server"));
-    }
-    candidates.push((SPECIAL_THANKS_JSON_URL.to_string(), "remote"));
-  }
-
-  let client = build_http_client(
-    &format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")),
-    6,
-  )?;
-
-  let mut last_err = "未能获取特别感谢名单".to_string();
-  for (config_url, source_tag) in candidates {
-    let Ok(parsed) = Url::parse(&config_url) else {
-      last_err = "无效的特别感谢配置地址".to_string();
-      continue;
-    };
-    if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
-      last_err = "仅支持 HTTPS 远程配置".to_string();
-      continue;
-    }
-
-    let resp = match client.get(parsed).send().await {
-      Ok(r) => r,
-      Err(e) => {
-        last_err = format!("拉取特别感谢名单失败: {e}");
-        continue;
-      }
-    };
-    if !resp.status().is_success() {
-      last_err = format!("拉取特别感谢名单返回 {}", resp.status());
-      continue;
-    }
-    let val = match resp.json::<serde_json::Value>().await {
-      Ok(v) => v,
-      Err(e) => {
-        last_err = format!("解析特别感谢名单失败: {e}");
-        continue;
-      }
-    };
-    let cfg = match parse_remote_thanks_config(val) {
-      Ok(c) => c,
-      Err(e) => {
-        last_err = e;
-        continue;
-      }
-    };
-
-    let mut info = build_thanks_base(&cfg, source_tag);
-    let (qq, wechat, alipay, binance) = tokio::join!(
-      resolve_thanks_entries(&client, cfg.qq, true),
-      resolve_thanks_entries(&client, cfg.wechat, false),
-      resolve_thanks_entries(&client, cfg.alipay, false),
-      resolve_thanks_entries(&client, cfg.binance, false)
-    );
-    info.qq = qq;
-    info.wechat = wechat;
-    info.alipay = alipay;
-    info.binance = binance;
-    return Ok(info);
-  }
-
-  Err(last_err)
-}
-
-fn special_thanks_has_entries(info: &SpecialThanksInfo) -> bool {
-  !info.qq.is_empty()
-    || !info.wechat.is_empty()
-    || !info.alipay.is_empty()
-    || !info.binance.is_empty()
-}
-
-pub async fn fetch_special_thanks(force: bool) -> Result<SpecialThanksInfo, String> {
-  let cache_lock = SPECIAL_THANKS_CACHE
-    .get_or_init(|| async { tokio::sync::Mutex::new(None) })
-    .await;
-  if !force {
-    let guard = cache_lock.lock().await;
-    if let Some((fetched_at, ref cached)) = *guard {
-      let ttl = if cached.source != "fallback" && special_thanks_has_entries(cached) {
-        std::time::Duration::from_secs(600)
-      } else {
-        std::time::Duration::from_secs(30)
-      };
-      if fetched_at.elapsed() < ttl {
-        return Ok(cached.clone());
-      }
-    }
-  }
-
-  let info = match load_remote_special_thanks().await {
-    Ok(remote) => remote,
-    Err(_) => fallback_special_thanks(),
-  };
-  let mut guard = cache_lock.lock().await;
-  *guard = Some((std::time::Instant::now(), info.clone()));
-  Ok(info)
+pub async fn fetch_special_thanks(_force: bool) -> Result<SpecialThanksInfo, String> {
+  // Local self-use build: bundled thanks.json only, no remote fetch and
+  // no avatar downloads.
+  Ok(fallback_special_thanks())
 }
 
 #[cfg(test)]
@@ -2076,61 +1431,29 @@ mod tests {
   use super::*;
 
   #[test]
-  fn parse_special_thanks_and_qq_avatar_fallback() {
+  fn parse_special_thanks_local_fallback() {
     let raw = r#"{
       "title": "特别感谢",
       "qq": [{ "name": "QQ赞赏者B", "qq": "12345678" }],
-      "wechat": [{ "name": "微信赞赏者A", "avatarUrl": "https://example.com/a.png", "note": "加油" }],
-      "alipay": [{ "name": "支付宝赞赏者D", "avatarUrl": "https://example.com/d.png" }],
+      "wechat": [{ "name": "微信赞赏者A", "note": "加油" }],
+      "alipay": [{ "name": "支付宝赞赏者D" }],
       "binance": [{ "name": "币安赞赏者C" }]
     }"#;
     let cfg: RemoteThanksConfig = serde_json::from_str(raw).expect("parse thanks json");
     assert_eq!(cfg.qq.len(), 1);
     assert_eq!(cfg.wechat.len(), 1);
     assert_eq!(cfg.alipay.len(), 1);
-    assert_eq!(
-      resolve_thanks_avatar_url(&cfg.qq[0], true).as_deref(),
-      Some("https://q1.qlogo.cn/g?b=qq&nk=12345678&s=100")
-    );
-    assert_eq!(
-      resolve_thanks_avatar_url(&cfg.wechat[0], false).as_deref(),
-      Some("https://example.com/a.png")
-    );
-    assert_eq!(
-      resolve_thanks_avatar_url(&cfg.alipay[0], false).as_deref(),
-      Some("https://example.com/d.png")
-    );
-    assert_eq!(resolve_thanks_avatar_url(&cfg.binance[0], false), None);
 
     let fb = fallback_special_thanks();
     assert_eq!(fb.title, "特别感谢");
     assert_eq!(fb.source, "fallback");
-
-    let wrapped = serde_json::json!({
-      "ok": true,
-      "version": 2,
-      "thanks": {
-        "title": "特别感谢",
-        "qq": [{ "name": "QQ朋友", "qq": "10001" }],
-        "wechat": [],
-        "alipay": [{ "name": "支付宝朋友", "avatarUrl": "data:image/png;base64,AAA" }],
-        "binance": []
-      }
-    });
-    let parsed_wrapped = parse_remote_thanks_config(wrapped).expect("parse wrapped thanks");
-    assert_eq!(parsed_wrapped.qq.len(), 1);
-    assert_eq!(parsed_wrapped.alipay.len(), 1);
-
-    let flat: serde_json::Value = serde_json::from_str(raw).expect("flat json");
-    let parsed_flat = parse_remote_thanks_config(flat).expect("parse flat thanks");
-    assert_eq!(parsed_flat.wechat.len(), 1);
   }
 
   #[test]
   fn select_github_asset_isolates_official_and_community() {
     let make = |name: &str| GithubAsset {
       name: name.to_string(),
-      browser_download_url: format!("https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16/{name}"),
+      browser_download_url: format!("https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16/{name}"),
       size: 100,
       digest: None,
     };
@@ -2186,49 +1509,69 @@ mod tests {
   fn edition_asset_guard_blocks_cross_edition_urls() {
     assert!(!is_asset_allowed_for_edition(
       "official",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.15/account-manager-community-windows-x64-setup.exe",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.15/account-manager-community-windows-x64-setup.exe",
       None
     ));
     assert!(!is_asset_allowed_for_edition(
       "official",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16-community/community-windows-x64-setup.exe",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16-community/community-windows-x64-setup.exe",
       Some("community-windows-x64-setup.exe")
     ));
     assert!(is_asset_allowed_for_edition(
       "official",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16/account-manager-windows-x64-setup.exe",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16/account-manager-windows-x64-setup.exe",
       Some("account-manager-windows-x64-setup.exe")
     ));
     assert!(!is_asset_allowed_for_edition(
       "community",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16/account-manager-windows-x64-setup.exe",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16/account-manager-windows-x64-setup.exe",
       Some("account-manager-windows-x64-setup.exe")
     ));
     assert!(is_asset_allowed_for_edition(
       "community",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16-community/community-windows-x64-setup.exe",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16-community/community-windows-x64-setup.exe",
       Some("community-windows-x64-setup.exe")
     ));
     assert!(!is_asset_allowed_for_edition(
       "official",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16-community/community-linux-x64.AppImage",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16-community/community-linux-x64.AppImage",
       Some("community-linux-x64.AppImage")
     ));
     assert!(is_asset_allowed_for_edition(
       "official",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16/account-manager-linux-x64.AppImage",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16/account-manager-linux-x64.AppImage",
       Some("account-manager-linux-x64.AppImage")
     ));
     assert!(!is_asset_allowed_for_edition(
       "community",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16/account-manager-linux-x64.AppImage",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16/account-manager-linux-x64.AppImage",
       Some("account-manager-linux-x64.AppImage")
     ));
     assert!(is_asset_allowed_for_edition(
       "community",
-      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.16-community/community-linux-x64.AppImage",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.16-community/community-linux-x64.AppImage",
       Some("community-linux-x64.AppImage")
     ));
+  }
+
+  #[test]
+  fn validate_download_url_only_allows_fork_releases() {
+    assert!(validate_download_url(
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v0.9.17-community/community-macos-universal.app.tar.gz"
+    )
+    .is_ok());
+    for bad in [
+      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.17/community-macos-universal.app.tar.gz",
+      "http://github.com/justcharlzG/multi-agent-account-manager/releases/download/v1/x-community.zip",
+      "https://user:pass@github.com/justcharlzG/multi-agent-account-manager/releases/download/v1/x-community.zip",
+      "https://github.com:8443/justcharlzG/multi-agent-account-manager/releases/download/v1/x-community.zip",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/v1/x-community.zip?dl=1",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/..%2f..%2fldjx7/x-community.zip",
+      "https://github.com/justcharlzG/multi-agent-account-manager/releases/download/../x-community.zip",
+      "https://api.diehao.top/releases/download/v1/x-community.zip",
+    ] {
+      assert!(validate_download_url(bad).is_err(), "should reject {bad}");
+    }
   }
 
   #[test]

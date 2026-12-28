@@ -2,17 +2,14 @@
   "name": "multi-agent-account-manager",
   "private": true,
   "version": "0.9.16",
-  "homepage": "https://diehao.ldjx7.qzz.io",
+  "homepage": "https://github.com/justcharlzG/multi-agent-account-manager",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
+    "check:local": "node scripts/check-local-build.mjs",
+    "dev": "node scripts/check-local-build.mjs && vite",
+    "build": "node scripts/check-local-build.mjs && tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri",
-    "pro:apply": "node scripts/tauri-pro.mjs apply",
-    "pro:clean": "node scripts/tauri-pro.mjs clean",
-    "dev:pro": "node scripts/tauri-pro.mjs dev",
-    "build:pro": "node scripts/tauri-pro.mjs build"
+    "tauri": "node scripts/check-local-build.mjs && tauri"
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.5",

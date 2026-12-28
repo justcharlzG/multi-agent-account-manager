@@ -9,10 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
-const PRO_PUBLIC_KEY_B64: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
-  Some(v) => v,
-  None => "",
-};
+/// No author signing key in the local self-use build.
+const PRO_PUBLIC_KEY_B64: &str = "";
 
 const SPONSORS_SIGN_PREFIX: &str = "DHSPN1";
 static UI_ENGLISH: AtomicBool = AtomicBool::new(true);
@@ -463,11 +461,14 @@ fn is_allowed_server_base(raw: &str) -> Option<String> {
   if parsed.query().is_some() || parsed.fragment().is_some() {
     return None;
   }
-  let allowed = parsed.scheme() == "https"
-    || (parsed.scheme() == "http"
-      && parsed.host_str().is_some_and(|h| {
-        h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")
-      }));
+  let allowed = !parsed
+    .host_str()
+    .is_some_and(crate::sync_bundle::is_author_server_host)
+    && (parsed.scheme() == "https"
+      || (parsed.scheme() == "http"
+        && parsed.host_str().is_some_and(|h| {
+          h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")
+        })));
   if allowed {
     Some(clean.to_string())
   } else {
@@ -475,15 +476,10 @@ fn is_allowed_server_base(raw: &str) -> Option<String> {
   }
 }
 
-pub fn resolve_welfare_base_url(fallback_url: Option<&str>) -> Option<(String, bool)> {
-  if let Some(official) = crate::self_hosted_sync::official_server_url() {
-    if let Some(clean) = is_allowed_server_base(&official) {
-      return Some((clean, true));
-    }
-  }
-  if let Some(fb) = fallback_url.and_then(is_allowed_server_base) {
-    return Some((fb, false));
-  }
+/// Sponsors / announcements / lottery are author-server features and are
+/// hard-disabled in the local self-use build: there is no welfare base URL,
+/// not even via the user's sync server.
+pub fn resolve_welfare_base_url(_fallback_url: Option<&str>) -> Option<(String, bool)> {
   None
 }
 
@@ -1321,6 +1317,9 @@ pub async fn claim_lottery_win(
   token: &str,
   win_id: &str,
 ) -> Result<LotteryWinItem, String> {
+  return Err("本地自用版已禁用抽奖功能".to_string());
+  #[allow(unreachable_code)]
+  {
   let clean_base = is_allowed_server_base(base_url)
     .ok_or_else(|| "服务端地址无效".to_string())?;
   let clean_id = win_id.trim();
@@ -1360,6 +1359,7 @@ pub async fn claim_lottery_win(
     win.link_url.clear();
   }
   Ok(win)
+  }
 }
 
 fn extract_api_error(status: reqwest::StatusCode, body: &str) -> String {
@@ -1381,6 +1381,9 @@ pub async fn join_lottery(
   token: &str,
   round_id: Option<String>,
 ) -> Result<LotteryJoinResult, String> {
+  return Err("本地自用版已禁用抽奖功能".to_string());
+  #[allow(unreachable_code)]
+  {
   let clean_base = is_allowed_server_base(base_url)
     .ok_or_else(|| "服务端地址无效".to_string())?;
   let client = shared_http_client()?;
@@ -1415,6 +1418,7 @@ pub async fn join_lottery(
       .unwrap_or(false),
     entry_count: val.get("entryCount").and_then(|v| v.as_i64()).unwrap_or(0),
   })
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

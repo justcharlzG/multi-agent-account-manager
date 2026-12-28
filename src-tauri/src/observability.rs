@@ -17,7 +17,8 @@ const MAX_RING_LINES: usize = 600;
 const MAX_LINE_CHARS: usize = 600;
 const MAX_FEATURE_MAP_KEYS: usize = 128;
 
-static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Telemetry is hard-disabled in the local self-use build.
+static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 static STATE: OnceLock<ObservabilityState> = OnceLock::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -461,9 +462,10 @@ pub fn get_install_id() -> String {
     .unwrap_or_else(|| daily_rotating_telemetry_id("uninitialized", now_ms()))
 }
 
-pub fn set_telemetry_enabled(enabled: bool) {
-  TELEMETRY_ENABLED.store(enabled, Ordering::Relaxed);
-  if !enabled {
+pub fn set_telemetry_enabled(_enabled: bool) {
+  // Hard-disabled: never re-enable, regardless of stored settings.
+  TELEMETRY_ENABLED.store(false, Ordering::Relaxed);
+  {
     if let Some(st) = STATE.get() {
       if let Ok(mut map) = st.feature_counts.lock() {
         map.clear();
@@ -473,7 +475,7 @@ pub fn set_telemetry_enabled(enabled: bool) {
 }
 
 pub fn is_telemetry_enabled() -> bool {
-  TELEMETRY_ENABLED.load(Ordering::Relaxed)
+  false
 }
 
 fn format_log_line(level: &str, category: &str, message: &str) -> String {
@@ -659,9 +661,12 @@ pub fn os_info_label() -> String {
 }
 
 pub async fn flush_telemetry_once(
-  base_url: &str,
-  locale: &str,
+  _base_url: &str,
+  _locale: &str,
 ) -> Result<usize, String> {
+  // Hard-disabled: telemetry is never uploaded in the local self-use build.
+  return Ok(0);
+  #[allow(unreachable_code)]
   if !is_telemetry_enabled() {
     return Ok(0);
   }
@@ -674,7 +679,7 @@ pub async fn flush_telemetry_once(
     .map(|(feature, count)| json!({ "feature": feature, "count": count }))
     .collect();
   let count_len = events.len();
-  let clean_base = base_url.trim().trim_end_matches('/');
+  let clean_base = _base_url.trim().trim_end_matches('/');
   let url = format!("{clean_base}/v1/telemetry/batch");
 
   let client = crate::platform::new_reqwest_client_builder_with_alpn(true)
@@ -688,7 +693,7 @@ pub async fn flush_telemetry_once(
     "arch": std::env::consts::ARCH,
     "osVersion": os_info_label(),
     "appVersion": env!("CARGO_PKG_VERSION"),
-    "locale": locale,
+    "locale": _locale,
     "isPro": false,
     "events": events,
   }));
@@ -713,6 +718,11 @@ pub async fn submit_diagnostic_report_to_server(
   meta: &Value,
   logs: &str,
 ) -> Result<String, String> {
+  // Hard-disabled: diagnostics are never uploaded; local export only.
+  let _ = (base_url, access_token, summary, meta, logs);
+  return Err("本地自用版已禁用诊断日志上报，请使用「导出本地日志」".to_string());
+  #[allow(unreachable_code)]
+  {
   let clean_base = base_url.trim().trim_end_matches('/');
   let url = format!("{clean_base}/v1/diagnostics/report");
 
@@ -757,6 +767,7 @@ pub async fn submit_diagnostic_report_to_server(
     .ok_or_else(|| "服务端未返回工单号".to_string())?
     .to_string();
   Ok(report_id)
+  }
 }
 
 #[cfg(test)]
@@ -833,20 +844,20 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
 
     {
       let _guard = TELEMETRY_TEST_LOCK.lock().unwrap();
-      let prev_enabled = TELEMETRY_ENABLED.swap(true, Ordering::Relaxed);
+      // Telemetry is hard-disabled: pending features are never restored.
       restore_pending_features(&st, taken);
-      assert_eq!(st.feature_counts.lock().unwrap().get("chat.direct.send"), Some(&3));
-      TELEMETRY_ENABLED.store(prev_enabled, Ordering::Relaxed);
+      assert!(st.feature_counts.lock().unwrap().is_empty());
     }
 
     let _ = fs::remove_dir_all(&dir);
   }
 
   #[test]
-  fn telemetry_defaults_on_and_id_rotates_daily() {
+  fn telemetry_hard_disabled_and_id_rotates_daily() {
     {
       let _guard = TELEMETRY_TEST_LOCK.lock().unwrap();
-      assert!(TELEMETRY_ENABLED.load(Ordering::Relaxed));
+      assert!(!TELEMETRY_ENABLED.load(Ordering::Relaxed));
+      assert!(!is_telemetry_enabled());
     }
     let id1 = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000);
     let id1_same_day = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000 + 3_600_000);

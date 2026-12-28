@@ -22,18 +22,10 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
-const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
-
+/// Local self-use build: there is no author/official server. Sync only ever
+/// connects to a server the user configured themselves.
 pub fn official_server_url() -> Option<String> {
-  let clean = RAW_OFFICIAL_SERVER_URL.trim().trim_end_matches('/');
-  if clean.starts_with("https://") || clean.starts_with("http://") {
-    Some(clean.to_string())
-  } else {
-    None
-  }
+  None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,39 +248,22 @@ pub fn same_server_origin(a: &str, b: &str) -> bool {
     && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-const LEGACY_OFFICIAL_SERVER_URLS: &[&str] = &["https://ldjx7.dpdns.org"];
-
 pub fn is_legacy_official_server_url(raw: &str) -> bool {
-  LEGACY_OFFICIAL_SERVER_URLS
-    .iter()
-    .any(|legacy| same_server_origin(raw, legacy))
+  crate::sync_bundle::is_author_server_url(raw)
 }
 
+/// Clear any stored author-server URLs left over from an official build so
+/// they can never be contacted again. User-configured servers are untouched
+/// (the legacy host list above is a blocklist, not a connection target).
 pub fn migrate_legacy_official_server_urls(store: &mut crate::storage::AccountsStoreFile) -> bool {
-  let Some(official) = official_server_url() else {
-    return false;
-  };
-  migrate_legacy_official_server_urls_to(store, &official)
-}
-
-fn migrate_legacy_official_server_urls_to(
-  store: &mut crate::storage::AccountsStoreFile,
-  official: &str,
-) -> bool {
   let mut changed = false;
-  if !store.cloud_account.server_url.trim().is_empty()
-    && is_legacy_official_server_url(&store.cloud_account.server_url)
-    && !same_server_origin(&store.cloud_account.server_url, official)
-  {
-    store.cloud_account.server_url = official.to_string();
+  if is_legacy_official_server_url(&store.cloud_account.server_url) {
+    store.cloud_account.server_url = String::new();
+    store.cloud_account.access_token = String::new();
     changed = true;
   }
-  if store.settings.webdav.provider == CloudSyncProvider::SelfHosted
-    && !store.settings.webdav.url.trim().is_empty()
-    && is_legacy_official_server_url(&store.settings.webdav.url)
-    && !same_server_origin(&store.settings.webdav.url, official)
-  {
-    store.settings.webdav.url = official.to_string();
+  if is_legacy_official_server_url(&store.settings.webdav.url) {
+    store.settings.webdav.url = String::new();
     changed = true;
   }
   changed
@@ -1685,21 +1660,25 @@ mod tests {
   }
 
   #[test]
-  fn migrate_legacy_official_server_urls_rewrites_only_legacy_official() {
+  fn migrate_legacy_official_server_urls_clears_only_legacy_official() {
     let mut store = crate::storage::AccountsStoreFile::default();
-    store.cloud_account.server_url = "https://ldjx7.dpdns.org".to_string();
+    store.cloud_account.server_url = "https://api.diehao.top".to_string();
+    store.cloud_account.access_token = "stale-official-token".to_string();
     store.settings.webdav.provider = CloudSyncProvider::SelfHosted;
     store.settings.webdav.url = "https://ldjx7.dpdns.org/".to_string();
-    assert!(migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
-    assert_eq!(store.cloud_account.server_url, "https://api.diehao.top");
-    assert_eq!(store.settings.webdav.url, "https://api.diehao.top");
-    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+    assert!(migrate_legacy_official_server_urls(&mut store));
+    assert_eq!(store.cloud_account.server_url, "");
+    assert_eq!(store.cloud_account.access_token, "");
+    assert_eq!(store.settings.webdav.url, "");
+    assert!(!migrate_legacy_official_server_urls(&mut store));
 
+    // A user-configured server is untouched, but an author host is cleared
+    // regardless of which sync provider it was stored under.
     store.cloud_account.server_url = "https://my-self-host.example.com".to_string();
     store.settings.webdav.provider = CloudSyncProvider::Webdav;
-    store.settings.webdav.url = "https://ldjx7.dpdns.org".to_string();
-    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+    store.settings.webdav.url = "https://sync.ldjx7.qzz.io".to_string();
+    assert!(migrate_legacy_official_server_urls(&mut store));
     assert_eq!(store.cloud_account.server_url, "https://my-self-host.example.com");
-    assert_eq!(store.settings.webdav.url, "https://ldjx7.dpdns.org");
+    assert_eq!(store.settings.webdav.url, "");
   }
 }

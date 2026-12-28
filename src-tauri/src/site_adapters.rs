@@ -9,29 +9,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
-
-const PRO_PUBLIC_KEY_B64: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
-  Some(v) => v,
-  None => "",
-};
+/// No author server / signing key in the local self-use build: remote
+/// site-adapter sync is disabled; built-in and local override adapters only.
+const PRO_PUBLIC_KEY_B64: &str = "";
 
 const ADAPTER_SIGN_PREFIX: &str = "DHADP1";
 
 fn server_base_url() -> Option<String> {
-  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
-  if clean.starts_with("https://") || clean.starts_with("http://") {
-    Some(clean.to_string())
-  } else {
-    None
-  }
+  None
 }
 
 pub fn has_server_configured() -> bool {
-  server_base_url().is_some()
+  false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,57 +397,8 @@ fn save_remote_cache_atomic(
   Ok(())
 }
 
-pub async fn sync_remote_adapters(app_data_dir: PathBuf) {
-  let Some(base_url) = server_base_url() else {
-    return;
-  };
-  let key_b64 = PRO_PUBLIC_KEY_B64.trim();
-  if key_b64.is_empty() {
-    return;
-  }
-  let Ok(client) = crate::platform::new_reqwest_client_builder()
-    .timeout(Duration::from_secs(10))
-    .build()
-  else {
-    return;
-  };
-
-  let cur_ver = load_remote_cached_adapters_with_key(&app_data_dir, key_b64)
-    .map(|(v, _)| v)
-    .unwrap_or(0);
-  let mut req = client.get(format!("{base_url}/v1/adapters/latest"));
-  if cur_ver > 0 {
-    req = req.header(reqwest::header::IF_NONE_MATCH, format!("\"v{cur_ver}\""));
-  }
-  let Ok(resp) = req.send().await else {
-    return;
-  };
-  if !resp.status().is_success() {
-    return;
-  }
-  let Ok(body) = resp.text().await else {
-    return;
-  };
-  let Ok(val) = serde_json::from_str::<Value>(&body) else {
-    return;
-  };
-  let ver = val.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-  let updated_at_ms = val.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
-  let raw_payload = val.get("rawPayload").and_then(|v| v.as_str()).unwrap_or("");
-  let signature = val.get("signature").and_then(|v| v.as_str()).unwrap_or("");
-  if ver <= 0 || ver <= cur_ver {
-    return;
-  }
-  if verify_signed_adapters_with_key(ver, raw_payload, signature, key_b64).is_err() {
-    return;
-  }
-  let cache = RemoteSiteAdaptersCache {
-    version: ver,
-    raw_payload: raw_payload.to_string(),
-    signature: signature.to_string(),
-    updated_at_ms,
-  };
-  let _ = save_remote_cache_atomic(&app_data_dir, &cache);
+pub async fn sync_remote_adapters(_app_data_dir: PathBuf) {
+  // Hard-disabled: adapters are never fetched from an author server.
 }
 
 fn parse_overrides_str(raw: &str) -> Result<Vec<SiteAdapterConfig>, String> {
@@ -506,13 +446,9 @@ fn merge_adapter_layers(
   result
 }
 
-fn load_effective_adapters_with_key(app_data_dir: &Path, key_b64: &str) -> Vec<SiteAdapterConfig> {
+fn load_effective_adapters_with_key(app_data_dir: &Path, _key_b64: &str) -> Vec<SiteAdapterConfig> {
+  // Remote-cached adapters from an official build are ignored on purpose.
   let mut result = builtin_site_adapters();
-  if !key_b64.trim().is_empty() {
-    if let Some((_, remote)) = load_remote_cached_adapters_with_key(app_data_dir, key_b64) {
-      result = merge_adapter_layers(result, remote);
-    }
-  }
   let path = override_file_path(app_data_dir);
   if let Ok(raw) = fs::read_to_string(path) {
     if let Ok(local) = parse_overrides_str(&raw) {
@@ -1018,7 +954,7 @@ mod tests {
   }
 
   #[test]
-  fn remote_signed_adapters_verify_and_three_layer_merge() {
+  fn remote_cached_adapters_are_ignored_and_local_override_wins() {
     use super::{
       load_effective_adapters_with_key, save_remote_cache_atomic, verify_signed_adapters_with_key,
       RemoteSiteAdaptersCache, ADAPTER_SIGN_PREFIX,
@@ -1050,15 +986,15 @@ mod tests {
     )
     .unwrap();
 
-    // 仅远程生效：builtin < remote
+    // 本地自用版忽略官方版留下的远程缓存：只剩 builtin
     let after_remote = load_effective_adapters_with_key(&dir, &pk_b64);
-    assert_eq!(
+    assert_ne!(
       after_remote.iter().find(|a| a.id == "muse").unwrap().name,
       "Muse Remote"
     );
-    assert!(after_remote.iter().any(|a| a.id == "remote_only"));
+    assert!(!after_remote.iter().any(|a| a.id == "remote_only"));
 
-    // 本地覆盖远程：builtin < remote < local
+    // 本地覆盖仍生效：builtin < local
     let local_json = r##"[{"id":"muse","name":"Muse Local","hostPatterns":["muse.ai"]}]"##;
     validate_and_save_overrides(&dir, local_json).unwrap();
     let after_local = load_effective_adapters_with_key(&dir, &pk_b64);
@@ -1066,7 +1002,7 @@ mod tests {
       after_local.iter().find(|a| a.id == "muse").unwrap().name,
       "Muse Local"
     );
-    assert!(after_local.iter().any(|a| a.id == "remote_only"));
+    assert!(!after_local.iter().any(|a| a.id == "remote_only"));
     let _ = fs::remove_dir_all(&dir);
   }
 }

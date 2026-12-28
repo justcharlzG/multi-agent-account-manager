@@ -1,7 +1,7 @@
 services:
   diehao-sync:
-    image: ghcr.io/ldjx7/diehao-sync-server:latest
-    # build: .
+    image: diehao-sync-server:local
+    build: .
     container_name: diehao-sync-server
     restart: unless-stopped
     ports:
