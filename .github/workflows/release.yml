@@ -232,7 +232,6 @@ jobs:
 
   desktop-community:
     name: ${{ matrix.name }} (Community)
-    needs: [ios]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
     strategy:
